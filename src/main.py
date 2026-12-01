@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
 
 from src.config.config import settings
@@ -18,6 +18,7 @@ from src.api.extract_api import router as extract_router  # noqa: E402
 from src.core.admission import AdmissionController  # noqa: E402
 from src.core.exceptions import register_exception_handlers  # noqa: E402
 from src.middleware.admission import AdmissionMiddleware  # noqa: E402
+from src.consul.client import ConsulClient  # noqa: E402
 
 # 2) Control de admisión acotada por proceso (Factor 8). Una única instancia
 # por proceso/event loop; la capacidad se fija en el arranque desde la
@@ -36,15 +37,22 @@ async def lifespan(app: FastAPI):
     app.state.ready = False
     admission_controller.reopen()
     app.state.extraction_lock = asyncio.Lock()
-    app.state.ready = True
+    app.state.consul_client = None
     try:
-        yield
+        async with AsyncExitStack() as resources:
+            if settings.consul_enabled:
+                app.state.consul_client = await resources.enter_async_context(
+                    ConsulClient(settings)
+                )
+            app.state.ready = True
+            yield
     finally:
         # El apagado deja de admitir solicitudes nuevas (drain con 503); los
         # permisos ya concedidos siguen siendo válidos y se liberan con normalidad.
         app.state.ready = False
         admission_controller.close()
         app.state.extraction_lock = None
+        app.state.consul_client = None
 
 app = FastAPI(
     title="PDF Extract Text API",
