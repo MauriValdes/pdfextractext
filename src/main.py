@@ -12,7 +12,7 @@ configure_logging(
 )
 
 # 1) Dependencias de la aplicación (importadas con el logging ya configurado).
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request, status  # noqa: E402
 
 from src.api.extract_api import router as extract_router  # noqa: E402
 from src.core.admission import AdmissionController  # noqa: E402
@@ -33,13 +33,16 @@ admission_controller = AdmissionController(
 async def lifespan(app: FastAPI):
     # El arranque habilita nuevas admisiones; recupera el controlador de un
     # close() anterior (apagado previo o ciclo de pruebas).
+    app.state.ready = False
     admission_controller.reopen()
     app.state.extraction_lock = asyncio.Lock()
+    app.state.ready = True
     try:
         yield
     finally:
         # El apagado deja de admitir solicitudes nuevas (drain con 503); los
         # permisos ya concedidos siguen siendo válidos y se liberan con normalidad.
+        app.state.ready = False
         admission_controller.close()
         app.state.extraction_lock = None
 
@@ -49,6 +52,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.state.ready = False
 
 # 3) Middleware de admisión: aplica el control solo a POST /extract y responde
 # 503 cuando no hay capacidad. Debe registrarse aquí, antes de que la
@@ -72,3 +76,13 @@ async def root():
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
+
+
+@app.get("/ready")
+async def readiness_check(request: Request):
+    if not request.app.state.ready:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Servicio no preparado",
+        )
+    return {"status": "ready"}
