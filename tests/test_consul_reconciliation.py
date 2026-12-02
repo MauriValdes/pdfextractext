@@ -16,6 +16,16 @@ from src.consul.client import ConsulClient
 
 CONSUL_URL = "https://consul.test:8501"
 WAIT_SECONDS = 0.5
+TRAEFIK_CATALOG_TAGS = [
+    "traefik.enable=true",
+    "traefik.http.routers.extract-service.rule=Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)",
+    "traefik.http.routers.extract-service.entrypoints=internal",
+    "traefik.http.routers.extract-service.priority=1000",
+    "traefik.http.routers.extract-service.service=extract-service",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.path=/ready",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.interval=10s",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.timeout=2s",
+]
 
 
 class ControlledSleep:
@@ -221,7 +231,7 @@ async def test_periodic_reconciliation_repairs_missing_or_divergent_record_witho
         initial = await asyncio.wait_for(writes.get(), timeout=WAIT_SECONDS)
         service_id = initial["ID"]
 
-        registry[service_id]["Tags"] = ["traefik.enable=true"]
+        registry[service_id]["Tags"] = TRAEFIK_CATALOG_TAGS.copy()
         await sleeper.next_delay()
         sleeper.release()
         await next_snapshot_containing(service_id)
@@ -239,12 +249,20 @@ async def test_periodic_reconciliation_repairs_missing_or_divergent_record_witho
         assert divergent_repair["Address"] == "172.23.0.81"
 
         await sleeper.next_delay()
-        registry[service_id]["Tags"] = []
+        registry[service_id]["Tags"] = [
+            tag
+            for tag in TRAEFIK_CATALOG_TAGS
+            if not tag.endswith(".priority=1000")
+            and not tag.endswith(".interval=10s")
+        ] + [
+            "traefik.http.routers.extract-service.priority=10",
+            "traefik.http.services.extract-service.loadbalancer.healthcheck.interval=60s",
+        ]
         sleeper.release()
         await asyncio.wait_for(snapshots.get(), timeout=WAIT_SECONDS)
         tag_repair = await asyncio.wait_for(writes.get(), timeout=WAIT_SECONDS)
         assert tag_repair["ID"] == service_id
-        assert tag_repair["Tags"] == ["traefik.enable=true"]
+        assert tag_repair["Tags"] == TRAEFIK_CATALOG_TAGS
 
         await sleeper.next_delay()
         registry.pop(service_id)

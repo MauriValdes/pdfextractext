@@ -38,7 +38,34 @@ logger = logging.getLogger(__name__)
 _CONSUL_RECONCILIATION_INTERVAL_SECONDS = 10.0
 _CONSUL_RETRY_BASE_SECONDS = 1.0
 _CONSUL_RETRY_MAX_SECONDS = 30.0
-_TRAEFIK_ENABLE_TAG = "traefik.enable=true"
+_TRAEFIK_REQUIRED_TAGS = (
+    "traefik.enable=true",
+    "traefik.http.routers.extract-service.rule="
+    "Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)",
+    "traefik.http.routers.extract-service.entrypoints=internal",
+    "traefik.http.routers.extract-service.priority=1000",
+    "traefik.http.routers.extract-service.service=extract-service",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.path=/ready",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.interval=10s",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.timeout=2s",
+)
+
+
+def _has_required_traefik_tags(tags: object) -> bool:
+    if not isinstance(tags, list):
+        return False
+
+    required_by_key = {
+        tag.partition("=")[0]: tag for tag in _TRAEFIK_REQUIRED_TAGS
+    }
+    for tag in tags:
+        if not isinstance(tag, str):
+            continue
+        key, separator, _ = tag.partition("=")
+        if separator and key in required_by_key and tag != required_by_key[key]:
+            return False
+
+    return all(tag in tags for tag in _TRAEFIK_REQUIRED_TAGS)
 
 
 def _advertise_address() -> str:
@@ -60,7 +87,7 @@ def _consul_service_payload(service_id: str) -> dict:
     return {
         "ID": service_id,
         "Name": "extract-service",
-        "Tags": [_TRAEFIK_ENABLE_TAG],
+        "Tags": list(_TRAEFIK_REQUIRED_TAGS),
         "Address": address,
         "Port": 8000,
         "Check": {
@@ -109,15 +136,13 @@ async def _reconcile_consul_service(
                     "Address": payload["Address"],
                     "Port": payload["Port"],
                 }
-                tags = current.get("Tags", []) if current is not None else []
                 if (
                     current is None
                     or any(
                         current.get(key) != value
                         for key, value in expected.items()
                     )
-                    or not isinstance(tags, list)
-                    or _TRAEFIK_ENABLE_TAG not in tags
+                    or not _has_required_traefik_tags(current.get("Tags"))
                 ):
                     await _register_consul_service(client, payload)
 

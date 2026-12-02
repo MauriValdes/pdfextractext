@@ -18,6 +18,16 @@ from src.consul.client import ConsulClient
 CONSUL_URL = "https://consul.test:8501"
 CONSUL_TOKEN = "test-ms2-runtime-token"
 CONSUL_CA_FILE = "/tmp/consul-ca.pem"
+TRAEFIK_CATALOG_TAGS = [
+    "traefik.enable=true",
+    "traefik.http.routers.extract-service.rule=Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)",
+    "traefik.http.routers.extract-service.entrypoints=internal",
+    "traefik.http.routers.extract-service.priority=1000",
+    "traefik.http.routers.extract-service.service=extract-service",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.path=/ready",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.interval=10s",
+    "traefik.http.services.extract-service.loadbalancer.healthcheck.timeout=2s",
+]
 
 
 def _configure_consul(monkeypatch, handler, *, advertise_address=None):
@@ -88,7 +98,7 @@ async def test_registers_each_replica_with_stable_unique_id_and_contractual_chec
     first, second = registrations
     assert first["ID"] and second["ID"] and first["ID"] != second["ID"]
     assert first["Name"] == second["Name"] == "extract-service"
-    assert first["Tags"] == second["Tags"] == ["traefik.enable=true"]
+    assert first["Tags"] == second["Tags"] == TRAEFIK_CATALOG_TAGS
     assert first["Address"] == "172.23.0.41"
     assert second["Address"] == "172.23.0.42"
     assert first["Port"] == second["Port"] == 8000
