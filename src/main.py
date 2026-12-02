@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 _CONSUL_RECONCILIATION_INTERVAL_SECONDS = 10.0
 _CONSUL_RETRY_BASE_SECONDS = 1.0
 _CONSUL_RETRY_MAX_SECONDS = 30.0
+_TRAEFIK_ENABLE_TAG = "traefik.enable=true"
 
 
 def _advertise_address() -> str:
@@ -59,6 +60,7 @@ def _consul_service_payload(service_id: str) -> dict:
     return {
         "ID": service_id,
         "Name": "extract-service",
+        "Tags": [_TRAEFIK_ENABLE_TAG],
         "Address": address,
         "Port": 8000,
         "Check": {
@@ -107,8 +109,15 @@ async def _reconcile_consul_service(
                     "Address": payload["Address"],
                     "Port": payload["Port"],
                 }
-                if current is None or any(
-                    current.get(key) != value for key, value in expected.items()
+                tags = current.get("Tags", []) if current is not None else []
+                if (
+                    current is None
+                    or any(
+                        current.get(key) != value
+                        for key, value in expected.items()
+                    )
+                    or not isinstance(tags, list)
+                    or _TRAEFIK_ENABLE_TAG not in tags
                 ):
                     await _register_consul_service(client, payload)
 

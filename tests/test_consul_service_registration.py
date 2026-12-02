@@ -88,6 +88,7 @@ async def test_registers_each_replica_with_stable_unique_id_and_contractual_chec
     first, second = registrations
     assert first["ID"] and second["ID"] and first["ID"] != second["ID"]
     assert first["Name"] == second["Name"] == "extract-service"
+    assert first["Tags"] == second["Tags"] == ["traefik.enable=true"]
     assert first["Address"] == "172.23.0.41"
     assert second["Address"] == "172.23.0.42"
     assert first["Port"] == second["Port"] == 8000

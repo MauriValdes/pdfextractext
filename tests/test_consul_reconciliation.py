@@ -198,6 +198,7 @@ async def test_periodic_reconciliation_repairs_missing_or_divergent_record_witho
                 "Service": body["Name"],
                 "Address": body["Address"],
                 "Port": body["Port"],
+                "Tags": body.get("Tags", []),
             }
             await writes.put(body)
             return httpx.Response(200)
@@ -220,6 +221,7 @@ async def test_periodic_reconciliation_repairs_missing_or_divergent_record_witho
         initial = await asyncio.wait_for(writes.get(), timeout=WAIT_SECONDS)
         service_id = initial["ID"]
 
+        registry[service_id]["Tags"] = ["traefik.enable=true"]
         await sleeper.next_delay()
         sleeper.release()
         await next_snapshot_containing(service_id)
@@ -235,6 +237,14 @@ async def test_periodic_reconciliation_repairs_missing_or_divergent_record_witho
         )
         assert divergent_repair["ID"] == service_id
         assert divergent_repair["Address"] == "172.23.0.81"
+
+        await sleeper.next_delay()
+        registry[service_id]["Tags"] = []
+        sleeper.release()
+        await asyncio.wait_for(snapshots.get(), timeout=WAIT_SECONDS)
+        tag_repair = await asyncio.wait_for(writes.get(), timeout=WAIT_SECONDS)
+        assert tag_repair["ID"] == service_id
+        assert tag_repair["Tags"] == ["traefik.enable=true"]
 
         await sleeper.next_delay()
         registry.pop(service_id)
