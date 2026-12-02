@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import socket
+import threading
 from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
@@ -75,6 +76,7 @@ async def test_registers_each_replica_with_stable_unique_id_and_contractual_chec
             deregistrations.append(unquote(request.url.path.rsplit("/", 1)[-1]))
         return httpx.Response(200, json={})
 
+    monkeypatch.setattr(socket, "gethostname", lambda: "extract-replica-41")
     _configure_consul(
         monkeypatch,
         handler,
@@ -85,6 +87,7 @@ async def test_registers_each_replica_with_stable_unique_id_and_contractual_chec
         assert main.app.state.ready
     registration_seen.clear()
 
+    monkeypatch.setattr(socket, "gethostname", lambda: "extract-replica-42")
     _configure_consul(
         monkeypatch,
         handler,
@@ -109,13 +112,108 @@ async def test_registers_each_replica_with_stable_unique_id_and_contractual_chec
         strict=True,
     ):
         check = registration["Check"]
-        assert check["HTTP"] == f"http://{address}:8000/ready"
+        assert check["HTTP"] == (
+            f"http://{address}:8000/ready?instance_id={registration['ID']}"
+        )
         assert check["Interval"] == "10s"
         assert check["Timeout"] == "2s"
         assert check.get("Status", check.get("InitialStatus")) == "critical"
         assert check["DeregisterCriticalServiceAfter"] == "5m"
 
     assert deregistrations == [first["ID"], second["ID"]]
+
+
+@pytest.mark.asyncio
+async def test_identity_survives_same_container_restart_and_registration_updates_ip(
+    monkeypatch,
+):
+    registrations = []
+    registration_seen = asyncio.Event()
+
+    async def handler(request):
+        if request.url.path == "/v1/agent/service/register":
+            registrations.append(json.loads(request.content))
+            registration_seen.set()
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "stable-container-id")
+    _configure_consul(monkeypatch, handler, advertise_address="172.24.0.4")
+    async with main.lifespan(main.app):
+        await _wait_for(registration_seen)
+
+    registration_seen.clear()
+    _configure_consul(monkeypatch, handler, advertise_address="172.24.0.5")
+    async with main.lifespan(main.app):
+        await _wait_for(registration_seen)
+
+    assert len(registrations) == 2
+    assert registrations[0]["ID"] == registrations[1]["ID"]
+    assert registrations[0]["Address"] == "172.24.0.4"
+    assert registrations[1]["Address"] == "172.24.0.5"
+    assert registrations[0]["Check"]["HTTP"].endswith(
+        f"?instance_id={registrations[0]['ID']}"
+    )
+
+
+def test_recreated_container_cannot_make_old_healthcheck_pass_on_reused_ip(
+    monkeypatch,
+):
+    registrations = []
+    deregistrations = []
+    registration_seen = threading.Event()
+    container_hostname = "old-container-id"
+
+    async def handler(request):
+        if request.url.path == "/v1/agent/service/register":
+            registrations.append(json.loads(request.content))
+            registration_seen.set()
+        elif "/v1/agent/service/deregister/" in request.url.path:
+            deregistrations.append(unquote(request.url.path.rsplit("/", 1)[-1]))
+            return httpx.Response(503)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(
+        socket,
+        "gethostname",
+        lambda: container_hostname,
+    )
+    _configure_consul(monkeypatch, handler, advertise_address="172.24.0.4")
+    with TestClient(main.app) as client:
+        assert registration_seen.wait(timeout=1.0)
+        old_registration = registrations[-1]
+        assert client.get("/ready").status_code == 200
+
+    container_hostname = "recreated-container-id"
+    registration_seen.clear()
+    _configure_consul(monkeypatch, handler, advertise_address="172.24.0.4")
+    with TestClient(main.app) as client:
+        assert registration_seen.wait(timeout=1.0)
+        new_registration = registrations[-1]
+        assert new_registration["Address"] == old_registration["Address"]
+        assert new_registration["ID"] != old_registration["ID"]
+        assert client.get("/ready").status_code == 200
+        assert (
+            client.get(
+                "/ready",
+                params={"instance_id": new_registration["ID"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/ready",
+                params={"instance_id": old_registration["ID"]},
+            ).status_code
+            == 503
+        )
+
+    assert old_registration["Check"]["HTTP"].endswith(
+        f"?instance_id={old_registration['ID']}"
+    )
+    assert deregistrations == [
+        old_registration["ID"],
+        new_registration["ID"],
+    ]
 
 
 @pytest.mark.asyncio
@@ -203,7 +301,9 @@ async def test_ipv6_advertise_override_is_bracketed_in_ready_check_url(monkeypat
         await _wait_for(registration_seen)
 
     assert registrations[0]["Address"] == "fd00::41"
-    assert registrations[0]["Check"]["HTTP"] == "http://[fd00::41]:8000/ready"
+    assert registrations[0]["Check"]["HTTP"] == (
+        f"http://[fd00::41]:8000/ready?instance_id={registrations[0]['ID']}"
+    )
 
 
 @pytest.mark.asyncio

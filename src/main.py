@@ -4,7 +4,7 @@ import ipaddress
 import logging
 import random
 import socket
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 import uuid
 
 from src.config.config import settings
@@ -109,6 +109,7 @@ def _route_local_address() -> str:
 def _consul_service_payload(service_id: str) -> dict:
     address = _advertise_address()
     check_address = f"[{address}]" if ":" in address else address
+    instance_query = urlencode({"instance_id": service_id})
     return {
         "ID": service_id,
         "Name": "extract-service",
@@ -116,13 +117,22 @@ def _consul_service_payload(service_id: str) -> dict:
         "Address": address,
         "Port": 8000,
         "Check": {
-            "HTTP": f"http://{check_address}:8000/ready",
+            "HTTP": f"http://{check_address}:8000/ready?{instance_query}",
             "Interval": "10s",
             "Timeout": "2s",
             "Status": "critical",
             "DeregisterCriticalServiceAfter": "5m",
         },
     }
+
+
+def _service_id_for_container() -> str:
+    """Derive a stable Consul service ID from this container's stable hostname."""
+    hostname = socket.gethostname().strip()
+    if not hostname:
+        raise ValueError("Container identity is unavailable")
+    identity = uuid.uuid5(uuid.NAMESPACE_DNS, f"ms2-consul:{hostname}")
+    return f"extract-service-{identity}"
 
 
 async def _register_consul_service(
@@ -193,6 +203,7 @@ async def lifespan(app: FastAPI):
     admission_controller.reopen()
     app.state.extraction_lock = asyncio.Lock()
     app.state.consul_client = None
+    app.state.consul_service_id = None
     try:
         async with AsyncExitStack() as resources:
             registration_task = None
@@ -201,7 +212,8 @@ async def lifespan(app: FastAPI):
                 app.state.consul_client = await resources.enter_async_context(
                     ConsulClient(settings)
                 )
-                service_id = f"extract-service-{uuid.uuid4()}"
+                service_id = _service_id_for_container()
+                app.state.consul_service_id = service_id
                 registration_task = asyncio.create_task(
                     _reconcile_consul_service(app.state.consul_client, service_id)
                 )
@@ -225,12 +237,14 @@ async def lifespan(app: FastAPI):
                         # Shutdown must continue even when Consul is unavailable.
                         logger.warning("Best-effort MS2 service deregistration failed")
                 app.state.consul_client = None
+                app.state.consul_service_id = None
                 app.state.extraction_lock = None
     finally:
         app.state.ready = False
         admission_controller.close()
         app.state.extraction_lock = None
         app.state.consul_client = None
+        app.state.consul_service_id = None
 
 app = FastAPI(
     title="PDF Extract Text API",
@@ -265,10 +279,22 @@ async def health_check():
 
 
 @app.get("/ready")
-async def readiness_check(request: Request):
+async def readiness_check(
+    request: Request,
+    instance_id: str | None = None,
+):
     if not request.app.state.ready:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Servicio no preparado",
+        )
+    if instance_id is not None and instance_id != getattr(
+        request.app.state,
+        "consul_service_id",
+        None,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identidad de instancia incorrecta",
         )
     return {"status": "ready"}
