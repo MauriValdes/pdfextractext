@@ -124,6 +124,8 @@ async def test_uses_a_resolved_replica_ip_when_advertise_override_is_absent(
 ):
     registrations = []
     registration_seen = asyncio.Event()
+    route_queries = []
+    route_socket_calls = []
 
     async def handler(request):
         if request.url.path == "/v1/agent/service/register":
@@ -131,12 +133,43 @@ async def test_uses_a_resolved_replica_ip_when_advertise_override_is_absent(
             registration_seen.set()
         return httpx.Response(200, json={})
 
-    monkeypatch.setattr(socket, "gethostname", lambda: "extract-replica-17")
+    class RouteSocket:
+        def __init__(self, family, socktype, protocol):
+            route_socket_calls.append((family, socktype, protocol))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return None
+
+        def connect(self, destination):
+            self.destination = destination
+
+        def getsockname(self):
+            # This is the integration_ms2 address selected for the Consul route.
+            return ("172.24.0.5", 49152)
+
+    def resolve_consul(host, port, *, type):
+        route_queries.append((host, port, type))
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_DGRAM,
+                socket.IPPROTO_UDP,
+                "",
+                ("172.24.0.2", port),
+            )
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_consul)
     monkeypatch.setattr(
         socket,
-        "gethostbyname",
-        lambda hostname: "172.23.0.71" if hostname == "extract-replica-17" else None,
+        "gethostname",
+        lambda: "extract-replica-17",
     )
+    monkeypatch.setattr(socket, "gethostbyname", lambda hostname: "172.25.0.4")
+    monkeypatch.setattr(socket, "socket", RouteSocket)
     _configure_consul(monkeypatch, handler)
 
     async with main.lifespan(main.app):
@@ -144,7 +177,9 @@ async def test_uses_a_resolved_replica_ip_when_advertise_override_is_absent(
 
     address = ipaddress.ip_address(registrations[0]["Address"])
     assert isinstance(address, ipaddress.IPv4Address)
-    assert not address.is_loopback
+    assert str(address) == "172.24.0.5"
+    assert route_queries == [("consul.test", 8501, socket.SOCK_DGRAM)]
+    assert route_socket_calls == [(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)]
     assert registrations[0]["Port"] == 8000
 
 

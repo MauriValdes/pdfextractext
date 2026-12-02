@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import random
+import socket
 
 from fastapi.testclient import TestClient
 import httpx
@@ -321,6 +322,46 @@ async def test_shutdown_cancels_reconciliation_then_deregisters_before_client_cl
     assert service_id
     assert sleeper.cancelled.is_set()
     assert events.index("deregister") < events.index("client-close")
+
+
+@pytest.mark.asyncio
+async def test_temporary_consul_route_resolution_failure_retries_without_blocking_readiness(
+    monkeypatch,
+):
+    sleeper = ControlledSleep()
+    monkeypatch.setattr(main.asyncio, "sleep", sleeper)
+    resolution_attempts = 0
+    registrations = []
+    registration_seen = asyncio.Event()
+
+    def resolve_route():
+        nonlocal resolution_attempts
+        resolution_attempts += 1
+        if resolution_attempts == 1:
+            raise socket.gaierror("temporary Consul DNS failure")
+        return "172.24.0.5"
+
+    monkeypatch.setattr(main, "_advertise_address", resolve_route)
+
+    async def handler(request):
+        if request.url.path == "/v1/agent/service/register":
+            registrations.append(json.loads(request.content))
+            registration_seen.set()
+        return httpx.Response(200, json={})
+
+    _configure_consul(monkeypatch, handler)
+    async with main.lifespan(main.app):
+        assert main.app.state.ready
+        delay = await sleeper.next_delay()
+        assert 1 <= delay <= 30
+        assert main.app.state.ready
+        sleeper.release()
+        await asyncio.wait_for(registration_seen.wait(), timeout=WAIT_SECONDS)
+
+    assert resolution_attempts >= 2
+    assert len(registrations) == 1
+    assert registrations[0]["Address"] == "172.24.0.5"
+    assert registrations[0]["ID"].startswith("extract-service-")
 
 
 def test_standalone_readiness_and_admission_remain_independent_of_consul(monkeypatch):

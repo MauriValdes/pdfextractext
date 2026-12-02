@@ -51,6 +51,10 @@ def configure_consul(monkeypatch, *, enabled):
         "consul_ca_file": "/tmp/consul-ca.pem" if enabled else None,
     }
     monkeypatch.setattr(main, "settings", Settings(**values))
+    if enabled:
+        # These lifecycle tests use a simulated Consul endpoint and do not
+        # exercise route selection; keep their advertised address deterministic.
+        monkeypatch.setattr(main, "_advertise_address", lambda: "172.23.0.99")
 
 
 def test_disabled_consul_does_not_construct_a_client(monkeypatch, consul_client_factory):

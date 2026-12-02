@@ -4,6 +4,7 @@ import ipaddress
 import logging
 import random
 import socket
+from urllib.parse import urlsplit
 import uuid
 
 from src.config.config import settings
@@ -69,9 +70,9 @@ def _has_required_traefik_tags(tags: object) -> bool:
 
 
 def _advertise_address() -> str:
-    """Resolve this replica's reachable IPv4 address or use its explicit override."""
+    """Select the local interface used to reach Consul, unless explicitly overridden."""
     configured = settings.ms2_advertise_address
-    address = configured or socket.gethostbyname(socket.gethostname())
+    address = configured or _route_local_address()
     try:
         parsed = ipaddress.ip_address(address)
     except ValueError:
@@ -79,6 +80,30 @@ def _advertise_address() -> str:
     if parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
         raise ValueError("MS2 advertise address must be reachable by Consul")
     return str(parsed)
+
+
+def _route_local_address() -> str:
+    """Return the source IP selected by the OS route to the Consul endpoint."""
+    endpoint = urlsplit(settings.consul_url)
+    host = endpoint.hostname
+    if not host:
+        raise ValueError("Consul endpoint host is unavailable")
+    port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+    destinations = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+    last_error = None
+
+    for family, socktype, protocol, _, destination in destinations:
+        try:
+            with socket.socket(family, socktype, protocol) as route_socket:
+                # UDP connect selects a route and source address without sending data.
+                route_socket.connect(destination)
+                return route_socket.getsockname()[0]
+        except OSError as error:
+            last_error = error
+
+    if last_error is not None:
+        raise last_error
+    raise OSError("No route to the Consul endpoint could be selected")
 
 
 def _consul_service_payload(service_id: str) -> dict:
@@ -116,12 +141,12 @@ async def _reconcile_consul_service(
     client: ConsulClient,
     service_id: str,
 ) -> None:
-    payload = _consul_service_payload(service_id)
     registered = False
     retry_base = _CONSUL_RETRY_BASE_SECONDS
 
     while True:
         try:
+            payload = _consul_service_payload(service_id)
             if not registered:
                 await _register_consul_service(client, payload)
                 registered = True
