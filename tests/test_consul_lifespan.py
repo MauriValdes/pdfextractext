@@ -1,6 +1,7 @@
 """Lifecycle integration tests for the optional Consul client in MS2."""
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from src.config.config import Settings
@@ -16,9 +17,9 @@ class ConsulClientSpy:
         self.close_calls = 0
         self.instances.append(self)
 
-    async def request(self, method, path):
-        self.request_calls.append((method, path))
-        raise ConnectionError("Consul is unavailable")
+    async def request(self, method, path, *, json=None):
+        self.request_calls.append((method, path, json))
+        return httpx.Response(200)
 
     async def aclose(self):
         self.close_calls += 1
@@ -103,7 +104,7 @@ async def test_consul_client_is_closed_when_lifespan_body_raises(
     assert client.close_calls == 1
 
 
-def test_lifespan_does_not_send_consul_requests_and_health_is_independent(
+def test_lifespan_registration_does_not_affect_health_or_readiness(
     monkeypatch, consul_client_factory
 ):
     configure_consul(monkeypatch, enabled=True)
@@ -111,10 +112,14 @@ def test_lifespan_does_not_send_consul_requests_and_health_is_independent(
     with TestClient(main.app) as client:
         consul_client = getattr(main.app.state, "consul_client", None)
         assert consul_client is not None
-        assert consul_client.request_calls == []
+        calls_before_health = list(consul_client.request_calls)
         assert client.get("/health").status_code == 200
         assert client.get("/ready").status_code == 200
-        assert consul_client.request_calls == []
+        assert consul_client.request_calls == calls_before_health
+
+    paths = [path for _, path, _ in consul_client.request_calls]
+    assert "/v1/agent/service/register" in paths
+    assert any(path.startswith("/v1/agent/service/deregister/") for path in paths)
 
 
 def test_standalone_readiness_and_admission_remain_operational(

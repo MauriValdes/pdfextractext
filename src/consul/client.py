@@ -41,7 +41,13 @@ class ConsulClient:
     def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
         return url.scheme, url.host, url.port
 
-    async def request(self, method: str, path: str) -> httpx.Response:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: object | None = None,
+    ) -> httpx.Response:
         """Send a request only to the configured Consul origin."""
         if self._client is None:
             raise ConsulClientError("Consul HTTP client is closed")
@@ -51,7 +57,7 @@ class ConsulClient:
             raise ConsulClientError("Consul request path must be relative")
 
         try:
-            request = self._client.build_request(method, path)
+            request = self._client.build_request(method, path, json=json)
             if self._origin(request.url) != self._origin(self._base_url):
                 raise ConsulClientError("Consul request destination is not allowed")
             return await self._client.send(request)

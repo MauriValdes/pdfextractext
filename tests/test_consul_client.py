@@ -89,6 +89,31 @@ async def test_client_reuses_one_async_client_and_does_not_connect_on_constructi
 
 
 @pytest.mark.asyncio
+async def test_client_sends_json_payload_when_provided(consul_settings):
+    consul_client_class, _ = _consul_client_api()
+    requests = []
+
+    async def capture(request):
+        requests.append(request)
+        return httpx.Response(200)
+
+    async with consul_client_class(
+        consul_settings,
+        transport=httpx.MockTransport(capture),
+    ) as client:
+        response = await client.request(
+            "PUT",
+            "/v1/agent/service/register",
+            json={"Name": "extract-service", "Port": 8000},
+        )
+
+    assert response.status_code == 200
+    assert len(requests) == 1
+    assert requests[0].method == "PUT"
+    assert requests[0].read() == b'{"Name":"extract-service","Port":8000}'
+
+
+@pytest.mark.asyncio
 async def test_client_error_message_does_not_disclose_acl_token(consul_settings):
     consul_client_class, consul_client_error = _consul_client_api()
     token = consul_settings.consul_token

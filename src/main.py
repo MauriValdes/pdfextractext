@@ -1,5 +1,9 @@
 from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
+import ipaddress
+import logging
+import socket
+import uuid
 
 from src.config.config import settings
 from src.core.logging_config import configure_logging
@@ -29,6 +33,50 @@ admission_controller = AdmissionController(
     capacity=settings.max_admitted_extractions,
 )
 
+logger = logging.getLogger(__name__)
+
+
+def _advertise_address() -> str:
+    """Resolve this replica's reachable IPv4 address or use its explicit override."""
+    configured = settings.ms2_advertise_address
+    address = configured or socket.gethostbyname(socket.gethostname())
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        raise ValueError("MS2 advertise address must be a valid IP address") from None
+    if parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
+        raise ValueError("MS2 advertise address must be reachable by Consul")
+    return str(parsed)
+
+
+async def _register_consul_service(client: ConsulClient, service_id: str) -> None:
+    try:
+        address = _advertise_address()
+        check_address = f"[{address}]" if ":" in address else address
+        response = await client.request(
+            "PUT",
+            "/v1/agent/service/register",
+            json={
+                "ID": service_id,
+                "Name": "extract-service",
+                "Address": address,
+                "Port": 8000,
+                "Check": {
+                    "HTTP": f"http://{check_address}:8000/ready",
+                    "Interval": "10s",
+                    "Timeout": "2s",
+                    "Status": "critical",
+                    "DeregisterCriticalServiceAfter": "5m",
+                },
+            },
+        )
+        response.raise_for_status()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Consul remains optional at startup; reconciliation/backoff belongs to 5.6.
+        logger.warning("Initial MS2 service registration with Consul failed")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -40,15 +88,38 @@ async def lifespan(app: FastAPI):
     app.state.consul_client = None
     try:
         async with AsyncExitStack() as resources:
+            registration_task = None
+            service_id = None
             if settings.consul_enabled:
                 app.state.consul_client = await resources.enter_async_context(
                     ConsulClient(settings)
                 )
+                service_id = f"extract-service-{uuid.uuid4()}"
+                registration_task = asyncio.create_task(
+                    _register_consul_service(app.state.consul_client, service_id)
+                )
             app.state.ready = True
-            yield
+            try:
+                yield
+            finally:
+                app.state.ready = False
+                admission_controller.close()
+                if registration_task is not None:
+                    registration_task.cancel()
+                    await asyncio.gather(registration_task, return_exceptions=True)
+                if app.state.consul_client is not None and service_id is not None:
+                    try:
+                        response = await app.state.consul_client.request(
+                            "PUT",
+                            f"/v1/agent/service/deregister/{service_id}",
+                        )
+                        response.raise_for_status()
+                    except Exception:
+                        # Shutdown must continue even when Consul is unavailable.
+                        logger.warning("Best-effort MS2 service deregistration failed")
+                app.state.consul_client = None
+                app.state.extraction_lock = None
     finally:
-        # El apagado deja de admitir solicitudes nuevas (drain con 503); los
-        # permisos ya concedidos siguen siendo válidos y se liberan con normalidad.
         app.state.ready = False
         admission_controller.close()
         app.state.extraction_lock = None
