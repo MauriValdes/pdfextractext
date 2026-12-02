@@ -24,6 +24,7 @@ from src.api.extract_api import router as extract_router  # noqa: E402
 from src.core.admission import AdmissionController  # noqa: E402
 from src.core.exceptions import register_exception_handlers  # noqa: E402
 from src.middleware.admission import AdmissionMiddleware  # noqa: E402
+from src.middleware.correlation import CorrelationIdMiddleware  # noqa: E402
 from src.consul.client import ConsulClient  # noqa: E402
 
 # 2) Control de admisión acotada por proceso (Factor 8). Una única instancia
@@ -259,6 +260,9 @@ app.state.ready = False
 # aplicación reciba su primer scope: el stack ASGI se construye en ese primer
 # uso (antes incluso del lifespan) y add_middleware falla después.
 app.add_middleware(AdmissionMiddleware, admission=admission_controller)
+# Debe envolver admisión: así también etiqueta el 503 generado antes de llegar
+# a FastAPI, además de respuestas de validación y handlers de excepciones.
+app.add_middleware(CorrelationIdMiddleware)
 
 # Manejo centralizado de excepciones de dominio (AppError -> JSON HTTP)
 register_exception_handlers(app)
