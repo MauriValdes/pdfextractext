@@ -2,6 +2,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
 import ipaddress
 import logging
+import random
 import socket
 import uuid
 
@@ -34,6 +35,9 @@ admission_controller = AdmissionController(
 )
 
 logger = logging.getLogger(__name__)
+_CONSUL_RECONCILIATION_INTERVAL_SECONDS = 10.0
+_CONSUL_RETRY_BASE_SECONDS = 1.0
+_CONSUL_RETRY_MAX_SECONDS = 30.0
 
 
 def _advertise_address() -> str:
@@ -49,33 +53,77 @@ def _advertise_address() -> str:
     return str(parsed)
 
 
-async def _register_consul_service(client: ConsulClient, service_id: str) -> None:
-    try:
-        address = _advertise_address()
-        check_address = f"[{address}]" if ":" in address else address
-        response = await client.request(
-            "PUT",
-            "/v1/agent/service/register",
-            json={
-                "ID": service_id,
-                "Name": "extract-service",
-                "Address": address,
-                "Port": 8000,
-                "Check": {
-                    "HTTP": f"http://{check_address}:8000/ready",
-                    "Interval": "10s",
-                    "Timeout": "2s",
-                    "Status": "critical",
-                    "DeregisterCriticalServiceAfter": "5m",
-                },
-            },
-        )
-        response.raise_for_status()
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        # Consul remains optional at startup; reconciliation/backoff belongs to 5.6.
-        logger.warning("Initial MS2 service registration with Consul failed")
+def _consul_service_payload(service_id: str) -> dict:
+    address = _advertise_address()
+    check_address = f"[{address}]" if ":" in address else address
+    return {
+        "ID": service_id,
+        "Name": "extract-service",
+        "Address": address,
+        "Port": 8000,
+        "Check": {
+            "HTTP": f"http://{check_address}:8000/ready",
+            "Interval": "10s",
+            "Timeout": "2s",
+            "Status": "critical",
+            "DeregisterCriticalServiceAfter": "5m",
+        },
+    }
+
+
+async def _register_consul_service(
+    client: ConsulClient,
+    payload: dict,
+) -> None:
+    response = await client.request(
+        "PUT",
+        "/v1/agent/service/register",
+        json=payload,
+    )
+    response.raise_for_status()
+
+
+async def _reconcile_consul_service(
+    client: ConsulClient,
+    service_id: str,
+) -> None:
+    payload = _consul_service_payload(service_id)
+    registered = False
+    retry_base = _CONSUL_RETRY_BASE_SECONDS
+
+    while True:
+        try:
+            if not registered:
+                await _register_consul_service(client, payload)
+                registered = True
+            else:
+                response = await client.request("GET", "/v1/agent/services")
+                response.raise_for_status()
+                services = response.json()
+                current = services.get(service_id)
+                expected = {
+                    "ID": service_id,
+                    "Service": payload["Name"],
+                    "Address": payload["Address"],
+                    "Port": payload["Port"],
+                }
+                if current is None or any(
+                    current.get(key) != value for key, value in expected.items()
+                ):
+                    await _register_consul_service(client, payload)
+
+            retry_base = _CONSUL_RETRY_BASE_SECONDS
+            await asyncio.sleep(_CONSUL_RECONCILIATION_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            delay = random.uniform(
+                max(_CONSUL_RETRY_BASE_SECONDS, retry_base * 0.8),
+                min(_CONSUL_RETRY_MAX_SECONDS, retry_base * 1.5),
+            )
+            logger.warning("MS2 service reconciliation with Consul failed")
+            await asyncio.sleep(delay)
+            retry_base = min(_CONSUL_RETRY_MAX_SECONDS, retry_base * 2)
 
 
 @asynccontextmanager
@@ -96,7 +144,7 @@ async def lifespan(app: FastAPI):
                 )
                 service_id = f"extract-service-{uuid.uuid4()}"
                 registration_task = asyncio.create_task(
-                    _register_consul_service(app.state.consul_client, service_id)
+                    _reconcile_consul_service(app.state.consul_client, service_id)
                 )
             app.state.ready = True
             try:
