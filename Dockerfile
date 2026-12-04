@@ -23,4 +23,6 @@ EXPOSE 8000
 # 8. Comando para iniciar la aplicación usando uvicorn
 # Se usa un worker por réplica; las réplicas se escalan manualmente con
 # `docker compose up --scale document-service=N`.
-CMD ["uv", "run", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
+USER 10001:10001
+
+CMD ["uv", "run", "--no-sync", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
