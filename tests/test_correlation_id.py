@@ -2,10 +2,12 @@
 
 import asyncio
 import hashlib
+import logging
 import re
 import threading
 import uuid
 
+import fitz
 import httpx
 import pytest
 from fastapi import Request
@@ -156,6 +158,54 @@ def test_validation_error_logs_hash_without_raw_correlation_id(client, caplog):
         for record in caplog.records
     )
     assert correlation_id not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_status", "expected_event"),
+    [
+        (
+            "private-customer-name.pdf",
+            None,
+            200,
+            "extraction.completed",
+        ),
+        (
+            "private-customer-name.pdf",
+            b"%PDF-1.4 malformed private-parser-detail",
+            422,
+            "extraction.failed",
+        ),
+    ],
+)
+def test_extraction_events_are_structured_redacted_and_hash_correlated(
+    client, caplog, filename, content, expected_status, expected_event
+):
+    correlation_id = "ms2-structured-extraction-event"
+    expected_hash = hashlib.sha256(correlation_id.encode()).hexdigest()
+    caplog.set_level(logging.INFO)
+    if content is None:
+        pdf = fitz.open()
+        pdf.new_page().insert_text((72, 72), "synthetic test")
+        content = pdf.tobytes()
+        pdf.close()
+
+    response = client.post(
+        "/extract",
+        files={"file": (filename, content, "application/pdf")},
+        headers={HEADER: correlation_id},
+    )
+
+    extraction_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == expected_event
+    ]
+    assert response.status_code == expected_status
+    assert len(extraction_records) == 1
+    assert extraction_records[0].correlation_id_hash == expected_hash
+    assert filename not in caplog.text
+    assert correlation_id not in caplog.text
+    assert "private-parser-detail" not in caplog.text
 
 
 @pytest.mark.parametrize(
