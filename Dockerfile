@@ -6,6 +6,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 # 3. Establecemos la carpeta de trabajo dentro del contenedor 📁
 WORKDIR /app
+ENV UV_CACHE_DIR=/tmp/uv-cache
 
 # 4. Copiamos los archivos de configuración de dependencias primero
 # Esto ayuda a que Docker cachee las instalaciones y sea más rápido
@@ -23,4 +24,6 @@ EXPOSE 8000
 # 8. Comando para iniciar la aplicación usando uvicorn
 # Se usa un worker por réplica; las réplicas se escalan manualmente con
 # `docker compose up --scale document-service=N`.
-CMD ["uv", "run", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
+USER 10001:10001
+
+CMD ["uv", "run", "--no-sync", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]

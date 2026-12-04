@@ -13,6 +13,7 @@ import logging
 import fitz  # PyMuPDF
 
 from src.core.exceptions import ExtractionError
+from src.middleware.correlation import get_correlation_id_hash
 from src.schemas.extraction import ExtractionResponse
 
 logger = logging.getLogger(__name__)
@@ -41,16 +42,24 @@ class ExtractionService:
             with fitz.open(stream=io.BytesIO(file_bytes), filetype="pdf") as doc:
                 content = "".join(page.get_text() for page in doc)
                 page_count = doc.page_count
-        except Exception as e:
-            logger.error("Error al parsear el PDF '%s': %s", filename, e)
-            raise ExtractionError(
-                f"No se pudo extraer el texto de '{filename or 'archivo'}'"
-            ) from e
+        except Exception as error:
+            logger.error(
+                "PDF extraction failed",
+                extra={
+                    "event": "extraction.failed",
+                    "correlation_id_hash": get_correlation_id_hash(),
+                    "error_code": type(error).__name__,
+                },
+            )
+            raise ExtractionError() from error
 
         logger.info(
-            "Extracción síncrona OK: '%s' -> %d página(s), %d caracteres",
-            filename,
-            page_count,
-            len(content),
+            "PDF extraction completed",
+            extra={
+                "event": "extraction.completed",
+                "correlation_id_hash": get_correlation_id_hash(),
+                "page_count": page_count,
+                "character_count": len(content),
+            },
         )
         return ExtractionResponse(content=content, page_count=page_count)

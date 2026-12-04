@@ -10,6 +10,12 @@ import logging
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from starlette.responses import PlainTextResponse
+
+from src.middleware.correlation import (
+    correlation_id_hash,
+    get_correlation_id_hash,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,15 +66,47 @@ class ExtractionError(AppError):
 async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
     """Traduce cualquier AppError (y subclases) a una respuesta JSON uniforme."""
     logger.warning(
-        "%s: %s %s -> %s",
+        "%s: %s %s -> HTTP %s",
         type(exc).__name__,
         request.method,
         request.url.path,
-        exc.detail,
+        exc.status_code,
+        extra={"correlation_id_hash": get_correlation_id_hash()},
     )
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
+    )
+
+
+async def unhandled_error_handler(
+    request: Request,
+    exc: Exception,
+) -> PlainTextResponse:
+    """Conserva el 500 estándar y correlaciona el error sin registrar su texto."""
+    logger.error(
+        "Unhandled %s: %s %s -> HTTP 500",
+        type(exc).__name__,
+        request.method,
+        request.url.path,
+        extra={
+            "correlation_id_hash": (
+                correlation_id_hash(request.scope["state"]["correlation_id"])
+                if request.scope.get("state", {}).get("correlation_id")
+                else None
+            )
+        },
+    )
+    correlation_id = request.scope.get("state", {}).get("correlation_id")
+    headers = (
+        {"X-Correlation-ID": correlation_id}
+        if correlation_id is not None
+        else None
+    )
+    return PlainTextResponse(
+        "Internal Server Error",
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        headers=headers,
     )
 
 
@@ -79,3 +117,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     por lo que registrar la clase base AppError cubre todas las subclases.
     """
     app.add_exception_handler(AppError, app_error_handler)
+    # Starlette instala el handler de Exception en ServerErrorMiddleware,
+    # exterior a los middleware de usuario; por eso debe reflejar el header
+    # aquí para errores inesperados generados fuera del stack de correlación.
+    app.add_exception_handler(Exception, unhandled_error_handler)
