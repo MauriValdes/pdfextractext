@@ -1,95 +1,35 @@
-# Microservicio de Extracción de Texto PDF (`pdfextractext`)
+# MS2 — PDF text extraction
 
-> **Cátedra:** Desarrollo de Software — Universidad Tecnológica Nacional (UTN - FRSR)  
-> **Integrantes:** Fausto & Equipo  
-> **Proyecto:** Trabajo Práctico de Test de Carga, Estrés y Optimización de Microservicio
+MS2 (`pdfextractext`) extracts text from PDF in memory and is stateless. It has no database connection or durable queue. The worker calls it over HTTP through the private Traefik internal endpoint; clients do not receive a public `/extract` route.
 
----
+## API
 
-## 📌 Contexto y Evolución de la Arquitectura
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Liveness |
+| GET | `/ready` | Local initialization readiness |
+| POST | `/extract` | Extract PDF and return text/page count |
 
-Este repositorio implementa un **microservicio 100% *stateless* (sin estado)** dedicado en exclusiva a la extracción síncrona de texto desde archivos PDF.
+The integrated Compose registers each replica independently in Consul over HTTPS/TLS. Consul ACL tokens are per-role and supplied from the private local environment; the service can start in degraded mode if Consul is unavailable and retries registration. Admission control is per replica; it does not set a global capacity guarantee.
 
-### 🎯 Principales Decisiones de Ingeniería y Optimización
-1. **Procesamiento síncrono stateless:** el servicio procesa el PDF en memoria y responde directamente en la misma conexión HTTP, sin persistencia ni colas de tareas.
-2. **Procesamiento de Streams en Memoria (`Zero-Disk I/O`):** Se optimizó la lectura del cuerpo de la petición mediante `await request.body()` utilizando **PyMuPDF (`fitz`)**. Los bytes del PDF se procesan directo en memoria RAM sin volcar archivos temporales al disco.
-3. **Ejecución contenerizada:** FastAPI + Uvicorn escucha en el puerto interno `8000`. El Compose de MS2 no incluye proxy; el escalado de réplicas es manual. En el sistema integrado, los usuarios acceden mediante MS1.
+## Local run and tests
 
----
+Python 3.12+ and `uv` are required. Prepare `../pdfinfraestructure/.env` locally from its example; never commit it.
 
-## 🛠️ Especificación del Endpoint Obligatorio
-
-* **Ruta:** `POST /extract`
-* **Entrada (Request):** Archivo binario PDF enviado mediante `multipart/form-data` o *payload* binario directo en el cuerpo de la petición (`application/pdf`).
-* **Salida (Response - `200 OK`):** JSON estructurado con el texto extraído en Markdown y la cantidad de páginas del documento.
-
-```json
-{
-  "content": "# Título del Documento\nTexto extraído en formato Markdown...",
-  "page_count": 292
-}
+```sh
+uv sync --locked
+uv run --env-file ../pdfinfraestructure/.env uvicorn src.main:app --host 0.0.0.0 --port 8000
+uv run --locked pytest -q
 ```
 
-## Configuración local
+For integrated deployment, use only `pdfinfraestructure/docker-compose.integration.yml`. Scale replicas from that directory:
 
-MS2 solo utiliza `MAX_FILE_SIZE_MB` y `LOG_LEVEL`. La configuración compartida
-está documentada en `../pdfinfraestructure/.env.example`; crear allí el archivo
-local `.env` y cargarlo explícitamente al iniciar MS2:
-
-```bash
-uv run --env-file ../pdfinfraestructure/.env uvicorn src.main:app --host 0.0.0.0 --port 8002
-```
-
-La aplicación no busca ni necesita un archivo `.env` dentro del contenedor.
-En Compose individual, pasar el mismo archivo central con `--env-file`; Compose
-no descubre automáticamente un `.env` ubicado en el repositorio hermano.
-
-## Ejecución con Docker Compose
-
-El Compose base ejecuta MS2 sin proxy reverso ni publicación de puerto y permite
-escalar manualmente las réplicas:
-
-```bash
-docker compose --env-file ../pdfinfraestructure/.env up -d --scale document-service=3
-```
-
-Las réplicas escuchan en el puerto interno `8000` y no hay un endpoint HTTP
-balanceado para acceder desde el host. Para desarrollo o pruebas directas con
-una instancia, usar el override single:
-
-```bash
-docker compose --env-file ../pdfinfraestructure/.env -f docker-compose.yml -f docker-compose.single.yml up -d
-```
-
-La instancia queda disponible en `http://localhost:8000` (`/health` y
-`/extract`). El puerto host se puede cambiar con `MS2_HOST_PORT`; el puerto
-interno permanece en `8000`. Esta publicación directa es para desarrollo y
-pruebas: en el uso del sistema, el acceso de los usuarios se realiza a través
-de MS1.
-Si MS3 también se ejecuta en Compose single, configurar `APP_PORT=8001` para
-evitar que ambos servicios intenten publicar el mismo puerto host.
-
-### Despliegue integrado centralizado
-
-En el despliegue integrado, MS2 se ejecuta exclusivamente desde
-`../pdfinfraestructure/docker-compose.integration.yml`. Traefik interno en
-`proxy_internal` descubre y balancea las réplicas; MS2 no publica puertos en el
-host y no se añade una ruta pública hacia `/extract`. El escalado manual se
-realiza desde `pdfinfraestructure/`:
-
-```bash
-docker compose -f docker-compose.integration.yml up -d --scale extract-service=1
+```sh
 docker compose -f docker-compose.integration.yml up -d --scale extract-service=2
-docker compose -f docker-compose.integration.yml up -d --scale extract-service=3
-docker compose -f docker-compose.integration.yml up -d --scale extract-service=5
 ```
 
-El Compose integrado lee `pdfinfraestructure/.env` desde esa carpeta y entrega
-`MAX_FILE_SIZE_MB` y `LOG_LEVEL` a MS2; el contenedor no lee el archivo.
+Standalone `docker-compose.single.yml` is a development override, not the integrated topology. See the [Infrastructure README](https://github.com/MauriValdes/pdfinfraestructure/blob/integration/stage6-final/README.md) for TLS/ACL setup and system deployment.
 
-Para probar el extractor de forma aislada dentro del despliegue integrado, usar
-un contenedor temporal de k6 o curl conectado a `proxy_internal` y enviar la
-petición a `http://traefik-internal:8080/extract`. Esto no publica MS2 en el host
-ni crea una ruta en Traefik público. El override `docker-compose.single.yml`
-continúa siendo una opción de desarrollo standalone; no debe combinarse con el
-Compose integrado.
+## Limits
+
+Extraction is synchronous within an MS2 request but asynchronous relative to client PDF receipt because a separate durable worker makes the call. Result size/latency depends on PDF and host resources. The A27 result is a bounded experiment, not a maximum-capacity or SLO statement.
